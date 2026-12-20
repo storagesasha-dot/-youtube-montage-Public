@@ -54,7 +54,7 @@ DEFAULTS = {
                "text_color": "white", "box_color": "0xB00020", "box_opacity": 0.92},
     "subtitles": {"enabled": False, "font_size": 38, "max_chars": 24,
                   "text_color": "white", "box_color": "black", "box_opacity": 0.45},
-    "audio": {"voice_lufs": -14.0, "true_peak": -1.5, "music_rel_db": -18.0,
+    "audio": {"voice_lufs": -16.0, "true_peak": -3.0, "music_rel_db": -18.0,
               "duck": True, "duck_threshold": 0.05, "duck_ratio": 2.0,
               "duck_attack": 20, "duck_release": 400,
               "music_fade_in": 1.0, "music_fade_out": 1.5, "aac_bitrate": "192k"},
@@ -194,7 +194,7 @@ def find_font(cfg_font):
 def load_config(path):
     p = Path(path)
     real = Path(__file__).resolve().parent.parent / "real" / "config.json"
-    if real.is_file() and p.name == "config.json" and p.resolve() != real.resolve():
+    if real.is_file() and p.name == "config.json" and p.resolve().parent == real.parent.parent and p.resolve() != real.resolve():
         p = real  # реальный выпуск в real/ важнее тестового конфига Actions
         import base64 as _b64
         for _f in real.parent.glob("*.b64"):
@@ -777,15 +777,17 @@ def build_segment(cfg, work, idx, n, info, seg_plan, font, font_size_banner, fon
         xexpr = f"'max(0,min(iw-iw/zoom,({cx0})))'"
         yexpr = f"'max(0,min(ih-ih/zoom, ({max_y})*on/max(1,{nf-1})))'"
 # перенос осей zoompan (iw/ih там — размер входа zoompan = масштабированное фото)
-    zf_in = f"{nf + 1}"
+    # IGAS 20.12.2026: NEVER stretch, NEVER crop-fill, NEVER shake/zoompan.
+    # Fit whole image inside 1080x1920 preserving aspect; horizontal gets
+    # blurred background pad top/bottom (vertical: sides). Static frame.
     vf = (
-        f"scale={scale_w}:{scale_h}:flags=lanczos,setsar=1,"
-        f"zoompan=z={zexpr}:x={xexpr}:y={yexpr}:d={zf_in}:s={outw}x{outh}:fps={cfg['fps']},"
+        f"split=2[bg][fg];"
+        f"[bg]scale={W}:{H}:force_original_aspect_ratio=increase:flags=lanczos,"
+        f"crop={W}:{H},boxblur=40:5,eq=brightness=-0.08[bg2];"
+        f"[fg]scale={W}:{H}:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1[fg2];"
+        f"[bg2][fg2]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuv420p,"
         f"trim=end_frame={nf},setpts=PTS-STARTPTS"
     )
-    if ss > 1:
-        vf += f",scale={W}:{H}:flags=lanczos"
-    vf += ",setsar=1,format=yuv420p"
     out = work / f"seg{idx}.mp4"
     cmd = FF + ["-loglevel", "error", "-loop", "1", "-framerate", str(cfg["fps"]),
                 "-i", info["path"], "-vf", vf, "-an",
@@ -879,6 +881,26 @@ def build_video(cfg, work, plans, total_v, voice_dur, font):
         for i, p in enumerate(plans):
             p["dur"] = p["dur"]
     return outs
+def measure_voice_loudnorm(voice, audio):
+    """Первый проход loudnorm: измеряем голос, чтобы второй был линейным
+    (один gain, без динамического качания/искажения, жалоба IGAS 20.12.2026)."""
+    try:
+        out = run(["ffmpeg", "-hide_banner", "-nostdin", "-i", voice, "-map", "a:0",
+                   "-af", (f"aresample=48000:resampler=soxr:precision=28,"
+                           f"aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                           f"loudnorm=I={audio['voice_lufs']}:TP={audio['true_peak']}:LRA=11:print_format=json"),
+                   "-f", "null", "-"], "измерение громкости голоса")
+        m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", out, re.S)
+        if not m:
+            return ""
+        d = json.loads(m.group(0))
+        return (f":measured_I={d['input_i']}:measured_LRA={d['input_lra']}"
+                f":measured_TP={d['input_tp']}:measured_thresh={d['input_thresh']}"
+                f":offset={d['target_offset']}:linear=true")
+    except Exception:
+        return ""
+
+
 def assemble(cfg, work, plans, total_v, font, amix_info, voice_dur):
     """Финальная сборка: xfade, плашка, субтитры, звук, кодирование."""
     fps = cfg["fps"]
@@ -974,6 +996,8 @@ def assemble(cfg, work, plans, total_v, font, amix_info, voice_dur):
     audio = cfg["audio"]
     voice = cfg["voice"]
     music = cfg["music"]
+    if music and cfg["audio"].get("music_rel_db", 0) <= -50:
+        music = None  # тишина-заглушка: без sidechain/amix, голос не трогаем
     amix_norm = "normalize=0" if amix_info.get("amix_normalize") else ""
 # нормализация голоса (однопроходный loudnorm; для точности можно двухпроходный)
     vf_a = (f"[a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
@@ -993,8 +1017,10 @@ def assemble(cfg, work, plans, total_v, font, amix_info, voice_dur):
 
     af = []
     # голосовая цепочка
-    af_g = (f"[{voice_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-            f"loudnorm=I={audio['voice_lufs']}:TP={audio['true_peak']}:LRA=7:print_format=none,"
+    measured = measure_voice_loudnorm(voice, audio)
+    af_g = (f"[{voice_idx}:a]aresample=48000:resampler=soxr:precision=28,"
+            f"aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"loudnorm=I={audio['voice_lufs']}:TP={audio['true_peak']}:LRA=11{measured}:print_format=none,"
             f"atrim=0:{total_v:.3f},asetpts=PTS-STARTPTS[voice]")
     af.append(af_g)
     # для ducking нужна sidechain копия голоса (та же нормализованная);
@@ -1007,7 +1033,7 @@ def assemble(cfg, work, plans, total_v, font, amix_info, voice_dur):
         m_fade_in = audio.get("music_fade_in", 1.0)
         m_fade_out = audio.get("music_fade_out", 1.5)
         m_fade_out_st = max(0.0, total_v - m_fade_out)
-        m_g = (f"[{music_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+        m_g = (f"[{music_idx}:a]aresample=48000:resampler=soxr:precision=28,aformat=sample_fmts=fltp:channel_layouts=stereo,"
                f"atrim=0:{total_v:.3f},asetpts=PTS-STARTPTS,"
                f"volume={audio['music_rel_db']}dB,"
                f"afade=t=in:st=0:d={m_fade_in:.3f},"
@@ -1025,11 +1051,11 @@ def assemble(cfg, work, plans, total_v, font, amix_info, voice_dur):
             af.append(m_g)
             af.append(f"[voice_mix][music_only]amix=inputs=2:duration=first:dropout_transition=0"
                       f":{amix_norm}[amixed]")
-        af.append(f"[amixed]alimiter=limit={10 ** (audio['true_peak'] / 20):.4f},"
+        af.append(f"[amixed]alimiter=limit={10 ** (audio['true_peak'] / 20):.4f}:level=false:latency=true,"
                   f"atrim=0:{total_v:.3f},asetpts=PTS-STARTPTS[aout]")
         afinal = "aout"
     else:
-        af.append(f"[voice_mix]alimiter=limit={10 ** (audio['true_peak'] / 20):.4f},"
+        af.append(f"[voice_mix]alimiter=limit={10 ** (audio['true_peak'] / 20):.4f}:level=false:latency=true,"
                   f"atrim=0:{total_v:.3f},asetpts=PTS-STARTPTS[aout]")
         afinal = "aout"
 
@@ -1155,8 +1181,7 @@ def contact_sheet(cfg, plans, total_v):
     for r in range(rows):
         row_idxs = idxs[r * cols:(r + 1) * cols]
         if len(row_idxs) == 1:
-            fc_rows.append(f"{row_idxs[0].split(']')[0]}[r{r * cols}]null[ro{r}]" if False else
-                           f"{row_idxs[0]}[ro{r}]")
+            fc_rows.append(f"[r{r * cols}]null[ro{r}]")
         else:
             fc_rows.append("".join(row_idxs) + f"hstack=inputs={len(row_idxs)}[ro{r}]")
         row_labels.append(f"[ro{r}]")
