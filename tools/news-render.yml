@@ -1,0 +1,29 @@
+name: news-render
+# News TikTok montage on GitHub Actions (storagesasha-dot), same montage-claude.py as server.
+on:
+  workflow_dispatch:
+  push:
+    paths: ["input/**", "tools/montage-claude.py", "tools/tts_news.py"]
+concurrency: {group: news-render, cancel-in-progress: false}
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ffmpeg and font
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core
+      - name: Voice Puck gonzo, 3 Gemini keys parallel
+        env:
+          GEMINI_API_KEY_1: ${{ secrets.GEMINI_API_KEY_1 }}
+          GEMINI_API_KEY_2: ${{ secrets.GEMINI_API_KEY_2 }}
+          GEMINI_API_KEY_3: ${{ secrets.GEMINI_API_KEY_3 }}
+        run: |
+          if [ -s input/script.txt ]; then python3 tools/tts_news.py input/script.txt input/voice.wav; fi
+          ls -la input
+      - name: Montage 1080x1920 (montage-claude.py)
+        run: |
+          python3 tools/montage-claude.py input/config.json
+          ffprobe -v error -show_entries format=duration,size -show_entries stream=codec_name,width,height -of default=noprint_wrappers=1 out.mp4 || true
+      - uses: actions/upload-artifact@v4
+        with: {name: video, path: out.mp4, retention-days: 7}

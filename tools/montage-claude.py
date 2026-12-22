@@ -49,13 +49,20 @@ DEFAULTS = {
     "max_zoom": 1.05,
     "supersample": 3,
     "min_photo_width": 720,
-    "safe": {"top": 240, "bottom": 660, "left": 120, "right": 120},
+    "safe": {"top": 340, "bottom": 660, "left": 80, "right": 80},
     "banner": {"enabled": True, "font_size": 64, "y": None, "pad": 24,
                "text_color": "white", "box_color": "0xB00020", "box_opacity": 0.92},
     "subtitles": {"enabled": False, "font_size": 38, "max_chars": 24,
                   "text_color": "white", "box_color": "black", "box_opacity": 0.45},
-    "audio": {"voice_lufs": -16.0, "true_peak": -3.0, "music_rel_db": -18.0,
-              "duck": True, "duck_threshold": 0.05, "duck_ratio": 2.0,
+    # Анимированная графика (слово IGAS 21.12.2026): БЕЗ субтитров.
+    # На новость можно задать: label, metric_value, metric_label, metric_suffix, progress (0..1).
+    "graphics": {"enabled": True, "numbered_plates": True, "counters": True,
+                 "progress_bars": True, "hud": True, "flash_blur": True,
+                 "sfx": True, "accent": "0x00E676", "accent2": "0xFFD600",
+                 "plate_y": 1320, "counter_y": 1420, "progress_y": 1580},
+    "audio": {"voice_lufs": -16.0, "true_peak": -3.0, "music_rel_db": -22.0,
+              "music_enabled": True,
+              "duck": True, "duck_threshold": 0.03, "duck_ratio": 4.0,
               "duck_attack": 20, "duck_release": 400,
               "music_fade_in": 1.0, "music_fade_out": 1.5, "aac_bitrate": "192k"},
     "tts": {"enabled": False, "mode": "single", "force": False, "gap": 0.25},
@@ -193,14 +200,6 @@ def find_font(cfg_font):
 
 def load_config(path):
     p = Path(path)
-    real = Path(__file__).resolve().parent.parent / "real" / "config.json"
-    if real.is_file() and p.name == "config.json" and p.resolve().parent == real.parent.parent and p.resolve() != real.resolve():
-        p = real  # реальный выпуск в real/ важнее тестового конфига Actions
-        import base64 as _b64
-        for _f in real.parent.glob("*.b64"):
-            _out = _f.with_suffix("")
-            if not _out.is_file():
-                _out.write_bytes(_b64.b64decode(_f.read_text()))
     if not p.is_file():
         raise MontageError(f"Конфиг не найден: {path}")
     try:
@@ -814,7 +813,11 @@ def plan_segment_durations(news, total_v, fps):
             plans.append({"idx": k, "news": ni + 1, "img": img,
                           "start": a + per * j, "end": a + per * (j + 1), "dur": per,
                           "motion": n.get("motion"), "focus_x": n.get("focus_x"),
-                          "focus_y": n.get("focus_y"), "text": n.get("text", "")})
+                          "focus_y": n.get("focus_y"), "text": n.get("text", ""),
+                          "label": n.get("label", ""), "metric_value": n.get("metric_value"),
+                          "metric_label": n.get("metric_label", ""),
+                          "metric_suffix": n.get("metric_suffix", ""),
+                          "progress": n.get("progress")})
     return plans
 
 
@@ -901,6 +904,175 @@ def measure_voice_loudnorm(voice, audio):
         return ""
 
 
+
+# ───────────────── анимированная графика (без субтитров) ─────────────────
+
+def _seg_starts(plans, xf):
+    starts, acc = [], 0.0
+    for i, pl in enumerate(plans):
+        starts.append(acc)
+        acc += pl["dur"] - (xf if i < len(plans) - 1 else 0.0)
+    return starts
+
+
+def build_graphics_filters(cfg, work, plans, font, xf):
+    """Нумерованные плашки, счётчики, прогресс-бары, HUD, вспышки с блюром.
+    Возвращает (flash_filters, overlay_filters). Субтитров здесь нет."""
+    g = cfg.get("graphics") or {}
+    if not g.get("enabled", True):
+        return [], []
+    starts = _seg_starts(plans, xf)
+    accent = g.get("accent", "0x00E676")
+    accent2 = g.get("accent2", "0xFFD600")
+    flash, over = [], []
+    # вспышка + блюр на переходах
+    if g.get("flash_blur", True) and len(plans) > 1:
+        terms = "+".join(
+            f"0.38*exp(-((t-{t:.3f})/0.09)*((t-{t:.3f})/0.09))" for t in starts[1:])
+        flash.append(f"eq=brightness='{terms}':eval=frame")
+        en = "+".join(f"between(t,{t-0.13:.3f},{t+0.13:.3f})" for t in starts[1:])
+        flash.append(f"gblur=sigma=14:enable='{en}'")
+    gdir = work / "gfx"
+    gdir.mkdir(exist_ok=True)
+    total_news = max((pl.get("news", 1) for pl in plans), default=1)
+    seen_news = set()
+    for i, pl in enumerate(plans):
+        st, en_t = starts[i], starts[i] + pl["dur"]
+        en = f"between(t,{st:.3f},{en_t:.3f})"
+        # нумерованная плашка раздела (один раз на новость), въезд слева
+        if g.get("numbered_plates", True) and pl.get("news") not in seen_news:
+            seen_news.add(pl.get("news"))
+            label = (pl.get("label") or "").strip().upper()
+            txt = f"{pl.get('news', i+1):02d} · {label}" if label else f"{pl.get('news', i+1):02d}"
+            tf = gdir / f"plate{i}.txt"
+            tf.write_text(txt, encoding="utf-8")
+            # Слово IGAS 21.12.2026 21:28: плашка под видео, в нижней размытой зоне
+            # кадра 1080x1920 (y≈1320), не на лице и над прогресс-баром/описанием TikTok.
+            y = min(max(int(g.get("plate_y", 1320)), 1300), 1400)
+            pfs = 54
+            try:
+                from PIL import ImageFont
+                while pfs > 30 and ImageFont.truetype(str(font), pfs).getlength(txt) > 720:
+                    pfs -= 2
+            except Exception:
+                pass
+            over.append(
+                f"drawtext=fontfile={font}:textfile={tf}:expansion=none:fontsize={pfs}:"
+                f"fontcolor=white:x='if(lt(t-{st:.3f},0.35),-520+600*((t-{st:.3f})/0.35),80)':"
+                f"y={y}:box=1:boxcolor=black@0.55:boxborderw=18:enable='{en}'")
+            over.append(
+                f"drawbox=x=80:y={y+92}:w='min(420,420*max(0,(t-{st:.3f})/0.5))':h=8:"
+                f"color={accent}:t=fill:enable='{en}'")
+        # анимированный счётчик метрики
+        mv = pl.get("metric_value")
+        if g.get("counters", True) and mv is not None:
+            try:
+                mv = float(mv)
+            except (TypeError, ValueError):
+                mv = None
+            if mv is not None:
+                cy = int(g.get("counter_y", 1420))
+                suffix = str(pl.get("metric_suffix") or "").replace("%", "\\\\%")
+                expr = f"min({mv:g},{mv:g}*max(0,min(1,(t-{st:.3f})/1.2)))"
+                over.append(
+                    f"drawtext=fontfile={font}:text='%{{eif\\:{expr}\\:d}}{suffix}':"
+                    f"fontsize=118:fontcolor={accent2}:x=110:y={cy}:"
+                    f"box=1:boxcolor=black@0.5:boxborderw=20:enable='{en}'")
+                ml = (pl.get("metric_label") or "").strip().upper()
+                if ml:
+                    mf = gdir / f"metric{i}.txt"
+                    mf.write_text(ml, encoding="utf-8")
+                    over.append(
+                        f"drawtext=fontfile={font}:textfile={mf}:expansion=none:fontsize=44:"
+                        f"fontcolor=white:x=110:y={cy-72}:box=1:boxcolor=black@0.5:"
+                        f"boxborderw=14:enable='{en}'")
+        # прогресс-бар
+        if g.get("progress_bars", True):
+            prog = pl.get("progress")
+            try:
+                prog = float(prog) if prog is not None else pl.get("news", i+1) / total_news
+            except (TypeError, ValueError):
+                prog = pl.get("news", i+1) / total_news
+            prog = min(max(prog, 0.0), 1.0)
+            py = int(g.get("progress_y", 1580))
+            over.append(f"drawbox=x=90:y={py}:w=900:h=18:color=white@0.28:t=fill:enable='{en}'")
+            over.append(
+                f"drawbox=x=90:y={py}:w='900*{prog:.3f}*min(1,max(0,(t-{st:.3f})/1.2))':"
+                f"h=18:color={accent}:t=fill:enable='{en}'")
+        # HUD-уголки + сканирующая линия
+        if g.get("hud", True):
+            for (cx, cy, dx, dy) in ((80, 560, 1, 1), (W-80, 560, -1, 1),
+                                     (80, H-420, 1, -1), (W-80, H-420, -1, -1)):
+                over.append(f"drawbox=x={cx if dx>0 else cx-90}:y={cy}:w=90:h=6:"
+                            f"color={accent}@0.85:t=fill:enable='{en}'")
+                over.append(f"drawbox=x={cx if dx>0 else cx-6}:y={cy if dy>0 else cy-90}:w=6:h=90:"
+                            f"color={accent}@0.85:t=fill:enable='{en}'")
+            over.append(
+                f"drawbox=x='90+900*mod(t-{st:.3f},2.4)/2.4':y={int(g.get('progress_y',1580))-26}:"
+                f"w=4:h=70:color={accent2}@0.8:t=fill:enable='{en}'")
+    return flash, over
+
+
+FREE_FX = Path(__file__).resolve().parent / "assets" / "free-fx"
+
+def bundled_music():
+    """Готовая бесплатная музыка Mixkit (лицензия в assets/free-fx/LICENSES.md)."""
+    f = FREE_FX / "music-news-bass.mp3"
+    return str(f) if f.is_file() else None
+
+def make_sfx(cfg, work, plans, total_v, xf):
+    """Whoosh на переходах + клики счётчика/плашки, синтезируются ffmpeg. None если выкл."""
+    g = cfg.get("graphics") or {}
+    if not g.get("enabled", True) or not g.get("sfx", True):
+        return None
+    starts = _seg_starts(plans, xf)
+    whoosh_t = starts[1:]
+    click_t = []
+    for i, pl in enumerate(plans):
+        click_t.append(starts[i] + 0.06)
+        if pl.get("metric_value") is not None:
+            click_t += [starts[i] + 0.2 * k for k in range(1, 6)]
+    def pulse(times, width, amp):
+        if not times:
+            return "0"
+        return "+".join(
+            f"{amp}*exp(-((t-{t:.3f})/{width})*((t-{t:.3f})/{width}))" for t in times)
+    out = work / "sfx.wav"
+    # Готовые whoosh Mixkit (бесплатно, без атрибуции), по кругу на переходах;
+    # клики счётчика синтезируются. Нет файлов — старый синтез whoosh.
+    whoosh_files = [FREE_FX / f"whoosh{i}.mp3" for i in (1, 2, 3)]
+    whoosh_files = [f for f in whoosh_files if f.is_file()]
+    inputs = ["-f", "lavfi", "-i",
+              f"sine=frequency=1600:duration={total_v:.3f}:sample_rate=48000"]
+    parts = [f"[0:a]volume='{pulse(click_t,0.016,0.18)}':eval=frame,"
+             f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[c]"]
+    labels = ["[c]"]
+    if whoosh_files and whoosh_t:
+        for k, t in enumerate(whoosh_t):
+            inputs += ["-i", str(whoosh_files[k % len(whoosh_files)])]
+            delay = max(0, int((t - 0.25) * 1000))
+            parts.append(
+                f"[{k+1}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                f"atrim=0:0.9,asetpts=PTS-STARTPTS,volume=0.45,"
+                f"afade=t=out:st=0.65:d=0.25,adelay={delay}|{delay}[w{k}]")
+            labels.append(f"[w{k}]")
+    elif whoosh_t:
+        inputs = ["-f", "lavfi", "-i",
+                  f"anoisesrc=color=pink:duration={total_v:.3f}:sample_rate=48000"] + inputs
+        parts = [f"[0:a]bandpass=f=750:w=700,volume='{pulse(whoosh_t,0.13,0.55)}':eval=frame,"
+                 f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[w]",
+                 f"[1:a]volume='{pulse(click_t,0.016,0.18)}':eval=frame,"
+                 f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[c]"]
+        labels = ["[w]", "[c]"]
+    parts.append("".join(labels) +
+                 f"amix=inputs={len(labels)}:duration=longest:normalize=0,"
+                 f"atrim=0:{total_v:.3f},asetpts=PTS-STARTPTS[sfx]")
+    run(FF + ["-loglevel", "error"] + inputs +
+        ["-filter_complex", ";".join(parts), "-map", "[sfx]",
+         "-t", f"{total_v:.3f}", str(out)], "whoosh Mixkit + клики")
+    return out
+
+
 def assemble(cfg, work, plans, total_v, font, amix_info, voice_dur):
     """Финальная сборка: xfade, плашка, субтитры, звук, кодирование."""
     fps = cfg["fps"]
@@ -944,13 +1116,47 @@ def assemble(cfg, work, plans, total_v, font, amix_info, voice_dur):
     title = (cfg.get("title") or "").strip()
     title_files = []
     if banner.get("enabled") and title:
+        # Безопасная зона TikTok (слово IGAS 21.12.2026): верхняя плашка
+        # верх подложки не выше y=300 px (ниже поиска TikTok, скрин 20:19), по бокам
+        # минимум 80 px, текст целиком внутри, максимум 2 строки.
+        # Ограничения жёсткие и перекрывают значения из конфига.
+        pad = int(banner.get("pad", 24))
+        max_text_w = int((W - 2 * 80 - 2 * pad) * 0.94)
+        words = title.replace("\n", " ").split()
+        fs = int(banner["font_size"])
+
+        def text_width(s, size):
+            try:
+                from PIL import ImageFont
+                return ImageFont.truetype(str(font), size).getlength(s)
+            except Exception:
+                return len(s) * size * 0.62
+
+        def wrap2(size):
+            lines, cur = [], ""
+            for wd in words:
+                cand = f"{cur} {wd}".strip()
+                if cur and text_width(cand, size) > max_text_w:
+                    lines.append(cur)
+                    cur = wd
+                else:
+                    cur = cand
+            if cur:
+                lines.append(cur)
+            return lines
+
+        lines = wrap2(fs)
+        while (len(lines) > 2 or max(text_width(l, fs) for l in lines) > max_text_w) and fs > 28:
+            fs -= 2
+            lines = wrap2(fs)
+        title = "\n".join(lines[:2])
         tf = work / "title.txt"
         tf.write_text(title, encoding="utf-8")
-        fs = int(banner["font_size"])
         y = banner.get("y")
         if y is None:
-            y = int(safe["top"] * 0.45)
-        y = int(y)
+            y = int(safe["top"])
+        # y — верх текста; верх подложки (y - pad) не выше 300 px.
+        y = max(int(y), 300 + pad)
         # контрастная плашка-подложка: рисуем box у drawtext
         eps = banner.get("box_opacity", 0.92)
         bc = banner.get("box_color", "0xB00020")
@@ -982,6 +1188,10 @@ def assemble(cfg, work, plans, total_v, font, amix_info, voice_dur):
                 f"box=1:boxcolor={bc}@{eps}:boxborderw=10"
             )
 
+    # анимированная графика (без субтитров): вспышки первыми, плашки/счётчики/HUD поверх
+    _flash, _gfx = build_graphics_filters(cfg, work, plans, font, xf)
+    overlay_filters = _flash + overlay_filters + _gfx
+
     # fade in/out
     overlay_filters.append(f"fade=t=in:st=0:d={cfg['fade_in']:.3f}")
     overlay_filters.append(f"fade=t=out:st={max(0.0, total_v - cfg['fade_out']):.3f}:"
@@ -996,6 +1206,8 @@ def assemble(cfg, work, plans, total_v, font, amix_info, voice_dur):
     audio = cfg["audio"]
     voice = cfg["voice"]
     music = cfg["music"]
+    if not music and cfg["audio"].get("music_enabled", True):
+        music = bundled_music()  # готовая бесплатная музыка тихо под голос
     if music and cfg["audio"].get("music_rel_db", 0) <= -50:
         music = None  # тишина-заглушка: без sidechain/amix, голос не трогаем
     amix_norm = "normalize=0" if amix_info.get("amix_normalize") else ""
@@ -1011,9 +1223,13 @@ def assemble(cfg, work, plans, total_v, font, amix_info, voice_dur):
     cmd += ["-i", voice]
     if music:
         cmd += ["-stream_loop", "-1", "-i", music]
+    sfx_file = make_sfx(cfg, work, plans, total_v, xf)
+    if sfx_file:
+        cmd += ["-i", str(sfx_file)]
 
     voice_idx = n
     music_idx = n + 1 if music else None
+    sfx_idx = n + 1 + (1 if music else 0) if sfx_file else None
 
     af = []
     # голосовая цепочка
@@ -1052,12 +1268,21 @@ def assemble(cfg, work, plans, total_v, font, amix_info, voice_dur):
             af.append(f"[voice_mix][music_only]amix=inputs=2:duration=first:dropout_transition=0"
                       f":{amix_norm}[amixed]")
         af.append(f"[amixed]alimiter=limit={10 ** (audio['true_peak'] / 20):.4f}:level=false:latency=true,"
-                  f"atrim=0:{total_v:.3f},asetpts=PTS-STARTPTS[aout]")
-        afinal = "aout"
+                  f"atrim=0:{total_v:.3f},asetpts=PTS-STARTPTS[apre]")
     else:
         af.append(f"[voice_mix]alimiter=limit={10 ** (audio['true_peak'] / 20):.4f}:level=false:latency=true,"
-                  f"atrim=0:{total_v:.3f},asetpts=PTS-STARTPTS[aout]")
-        afinal = "aout"
+                  f"atrim=0:{total_v:.3f},asetpts=PTS-STARTPTS[apre]")
+
+    if sfx_idx is not None:
+        af.append(f"[{sfx_idx}:a]aresample=48000:resampler=soxr:precision=28,"
+                  f"aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                  f"atrim=0:{total_v:.3f},asetpts=PTS-STARTPTS[sfxin]")
+        af.append(f"[apre][sfxin]amix=inputs=2:duration=first:dropout_transition=0"
+                  f":{amix_norm},alimiter=limit={10 ** (audio['true_peak'] / 20):.4f}:"
+                  f"level=false:latency=true,atrim=0:{total_v:.3f},asetpts=PTS-STARTPTS[aout]")
+    else:
+        af.append("[apre]anull[aout]")
+    afinal = "aout"
 
     filtergraph = ";".join(parts + af)
     cmd += ["-filter_complex", filtergraph, "-map", f"[{vfinal}]", "-map", f"[{afinal}]",
